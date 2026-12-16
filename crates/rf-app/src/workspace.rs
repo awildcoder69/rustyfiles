@@ -6898,7 +6898,7 @@ impl Workspace {
                 busy,
                 git: git.is_some(),
                 ide: ide_button.is_some(),
-                update: matches!(crate::installer::state(), crate::installer::State::Ready(_)) || crate::addons_page::update_waiting().is_some(),
+                update: matches!(crate::installer::state(), crate::installer::State::Ready(_) | crate::installer::State::Conflict(..)) || crate::addons_page::update_waiting().is_some(),
             };
             crate::transfer_view::strip(&self.ops, p, rf_core::transfer::strip_room(bar_w, held), cx)
         });
@@ -6981,6 +6981,25 @@ impl Workspace {
                                 std::thread::spawn(crate::installer::restart_to_update);
                             })
                     }))
+                    // an upstream release paused due to a patch conflict or CI failure
+                    .children(match crate::installer::state() {
+                        crate::installer::State::Conflict(title, url) => Some(
+                            h_flex()
+                                .id("update-conflict")
+                                .h(px(22.))
+                                .px_2()
+                                .gap_1()
+                                .items_center()
+                                .rounded(theme::RADIUS_SM)
+                                .text_color(p.danger)
+                                .hover(|s| s.bg(p.hover))
+                                .child(Icon::new(L::TriangleAlert).size(px(12.)))
+                                .child(t!("Güncelleme çakışması"))
+                                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(w, cx))
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                        ),
+                        _ => None,
+                    })
                     // an add-on's new version: one click installs it (Settings › Add-ons can do it by itself)
                     .children(crate::addons_page::update_waiting().map(|what| {
                         h_flex()

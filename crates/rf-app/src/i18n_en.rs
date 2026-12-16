@@ -3187,4 +3187,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Dahili ekran", "Built-in display"),
     ("Dahili", "Built-in"),
     ("Harici", "External"),
+    ("Çakışmayı aç", "Open conflict"),
+    ("Güncelleme çakışması", "Update conflict"),
+    ("Özel değişikliklerinizle çakışma var; güncelleme duraklatıldı", "Conflicts with your custom changes; update paused"),
 ];

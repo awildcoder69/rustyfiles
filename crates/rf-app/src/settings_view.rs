@@ -5790,9 +5790,10 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
         // (the percent sign where the language puts it: issue 1114, "%85" in a language that writes "85%")
         State::Downloading(v, pct) => format!("{} {v} · {}", t!("İndiriliyor:"), crate::i18n::pct(*pct as f32)),
         State::Ready(v) => format!("{} {v}. {}", t!("İndirildi:"), t!("Yeniden başlatınca uygulanır.")),
+        State::Conflict(title, _) => title.clone(),
         State::Failed(e) => format!("{} {e}", t!("Denetlenemedi:")),
     };
-    let control = match state {
+    let control = match &state {
         State::NotInstalled => button("upd-web", p, t!("Sürümler sayfası"), |_, _| open_url(RELEASES_URL)),
         // (the app's own page in the Store, Store ID 9N240DPGLG00: its updates are offered there)
         State::Store => h_flex()
@@ -5829,6 +5830,17 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
                 window.refresh();
             }))
             .into_any_element(),
+        State::Conflict(_, url) => {
+            let url = url.clone();
+            h_flex()
+                .gap_2()
+                .child(button("upd-again", p, t!("Yeniden denetle"), |window, cx| {
+                    check_updates_now(cx);
+                    window.refresh();
+                }))
+                .child(button("upd-conflict", p, t!("Çakışmayı aç"), move |_, cx| cx.open_url(&url)))
+                .into_any_element()
+        }
         State::Checking | State::Downloading(..) => div().into_any_element(),
         _ => button("upd-check", p, t!("Güncellemeleri denetle"), |window, cx| {
             check_updates_now(cx);
@@ -5836,14 +5848,15 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
         }),
     };
     let _ = s;
-    let icon = match state {
+    let icon = match &state {
         State::Available(_) | State::Downloading(..) => L::Download,
         State::Ready(_) => L::CircleCheck,
+        State::Conflict(..) => L::TriangleAlert,
         _ => L::RefreshCw,
     };
     // behind the row: a light sweeping while checking, a bar filling while downloading, full when done
     let tint = p.accent;
-    let layer = match state {
+    let layer = match &state {
         // The sweep runs at the display's rate: drawn at the slow redraw's pace it stuttered at about 5 frames a second (user,
         // 2026-12-04). It asks for frames only while the card is on screen.
         State::Checking => Some(
@@ -5862,7 +5875,7 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
                 .top_0()
                 .bottom_0()
                 .left_0()
-                .w(relative(pct as f32 / 100.0))
+                .w(relative(*pct as f32 / 100.0))
                 .overflow_hidden()
                 .bg(tint.opacity(0.18))
                 .child(
@@ -5877,12 +5890,14 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
                 .into_any_element(),
         ),
         State::Ready(_) => Some(div().absolute().inset_0().bg(tint.opacity(0.14)).into_any_element()),
+        State::Conflict(..) => Some(div().absolute().inset_0().bg(p.danger.opacity(0.10)).into_any_element()),
         _ => None,
     };
     shell(p)
         .relative()
         .overflow_hidden()
         .when(matches!(state, State::Ready(_)), |d| d.border_color(tint.opacity(0.6)))
+        .when(matches!(state, State::Conflict(..)), |d| d.border_color(p.danger.opacity(0.6)))
         .children(layer)
         .child(card_body(p, icon, t!("Güncellemeler").into(), Some(text.into()), Some(control)))
         .into_any_element()
@@ -5929,7 +5944,7 @@ const REPO_URL: &str = "https://github.com/gelenmedya/rustyfiles";
 const SITE_URL: &str = "https://rustyfiles.com";
 const DISCORD_URL: &str = "https://discord.gg/K2banZ36zJ";
 const ISSUES_URL: &str = "https://github.com/gelenmedya/rustyfiles/issues/new";
-const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
+const RELEASES_URL: &str = "https://github.com/awildcoder69/rustyfiles/releases";
 
 /// The About page's top: the logo beside the name (the brand wordmark, as on rustyfiles.com and the speed test card), drawn once per
 /// theme at twice its size so it stays sharp up to 200 % scaling.

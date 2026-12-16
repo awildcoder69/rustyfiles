@@ -1963,12 +1963,14 @@ pub fn render_button(ops: &Entity<Ops>, p: &Palette, cx: &App) -> AnyElement {
         .children(crate::transfer_view::ring_layer(&ring, ring_color, p.text, animate))
         .children(crate::transfer_view::pulse_layer(&ring, p.accent, animate))
         .child(Icon::new(if unseen { L::CircleAlert } else { L::ListChecks }).size(px(16.)))
-        .when(running == 0 && matches!(crate::installer::state(), crate::installer::State::Ready(_)), |d| {
-            let dot = div().absolute().top(px(5.)).right(px(5.)).size(px(7.)).rounded_full().bg(p.accent);
+        .when(running == 0 && matches!(crate::installer::state(), crate::installer::State::Ready(_) | crate::installer::State::Conflict(..)), |d| {
+            let conflict = matches!(crate::installer::state(), crate::installer::State::Conflict(..));
+            let dot_color = if conflict { p.danger } else { p.accent };
+            let dot = div().absolute().top(px(5.)).right(px(5.)).size(px(7.)).rounded_full().bg(dot_color);
             // a few seconds of pulse when it becomes ready (an endless one would keep drawing frames)
-            let fresh = crate::installer::ready_since().is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(8));
+            let fresh = !conflict && crate::installer::ready_since().is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(8));
             if fresh {
-                let ring = p.accent;
+                let ring = dot_color;
                 d.child(dot).child(
                     div()
                         .absolute()
@@ -2833,12 +2835,18 @@ fn panel(ops: &Entity<Ops>, p: &Palette, cx: &App) -> Div {
 /// is ready (`None` otherwise).
 fn update_row(p: &Palette) -> Option<AnyElement> {
     use crate::installer::State;
-    let store = matches!(crate::installer::state(), State::StoreUpdate);
-    let (title, detail, pct, ready) = match crate::installer::state() {
-        State::Downloading(v, pct) => (t!("rustyfiles {v} indiriliyor").replace("{v}", &v), crate::i18n::pct(pct as f32), Some(pct), false),
-        State::Ready(v) => (t!("rustyfiles {v} hazır").replace("{v}", &v), t!("Yeniden başlatınca kurulur").to_string(), None, true),
+    enum Action {
+        None,
+        Restart,
+        Store,
+        Open(String),
+    }
+    let (title, detail, pct, edge, glyph, action) = match crate::installer::state() {
+        State::Downloading(v, pct) => (t!("rustyfiles {v} indiriliyor").replace("{v}", &v), crate::i18n::pct(pct as f32), Some(pct), p.accent, L::Download, Action::None),
+        State::Ready(v) => (t!("rustyfiles {v} hazır").replace("{v}", &v), t!("Yeniden başlatınca kurulur").to_string(), None, p.accent, L::RefreshCw, Action::Restart),
         // (the Store edition: told here too; its button opens the Store page instead of restarting)
-        State::StoreUpdate => (t!("Microsoft Store'da yeni sürüm var.").to_string(), String::new(), None, true),
+        State::StoreUpdate => (t!("Microsoft Store'da yeni sürüm var.").to_string(), String::new(), None, p.accent, L::RefreshCw, Action::Store),
+        State::Conflict(title, url) => (title, t!("Özel değişikliklerinizle çakışma var; güncelleme duraklatıldı").to_string(), None, p.danger, L::TriangleAlert, Action::Open(url)),
         _ => return None,
     };
     Some(
@@ -2851,12 +2859,12 @@ fn update_row(p: &Palette) -> Option<AnyElement> {
             .rounded(theme::RADIUS_SM)
             .bg(p.selection)
             .border_1()
-            .border_color(p.accent)
+            .border_color(edge)
             .child(
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(Icon::new(if ready { L::RefreshCw } else { L::Download }).size(px(16.)).text_color(p.accent))
+                    .child(Icon::new(glyph).size(px(16.)).text_color(edge))
                     .child(
                         v_flex()
                             .flex_1()
@@ -2864,28 +2872,37 @@ fn update_row(p: &Palette) -> Option<AnyElement> {
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
                             .child(div().text_xs().text_color(p.text_secondary).child(detail)),
                     )
-                    .when(ready, |d| {
-                        d.child(
-                            div()
-                                .id("sc-update-restart")
-                                .px_3()
-                                .py_1()
-                                .rounded(theme::RADIUS_SM)
-                                .bg(p.accent)
-                                .text_color(p.accent_text)
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .cursor_pointer()
-                                .hover(|s| s.opacity(0.9))
-                                .child(if store { t!("Microsoft Store'da aç") } else { t!("Yeniden başlat") })
-                                .on_click(move |_, _, cx| {
-                                    if store {
-                                        cx.open_url(crate::settings_view::STORE_PAGE);
-                                    } else {
-                                        std::thread::spawn(crate::installer::restart_to_update);
-                                    }
-                                }),
-                        )
+                    .children(match action {
+                        Action::None => None,
+                        action => {
+                            let label = match &action {
+                                Action::Store => t!("Microsoft Store'da aç"),
+                                Action::Open(_) => t!("Aç"),
+                                _ => t!("Yeniden başlat"),
+                            };
+                            Some(
+                                div()
+                                    .id("sc-update-restart")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(theme::RADIUS_SM)
+                                    .bg(edge)
+                                    .text_color(p.accent_text)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.9))
+                                    .child(label)
+                                    .on_click(move |_, _, cx| match &action {
+                                        Action::Store => cx.open_url(crate::settings_view::STORE_PAGE),
+                                        Action::Open(url) => cx.open_url(url),
+                                        Action::Restart => {
+                                            std::thread::spawn(crate::installer::restart_to_update);
+                                        }
+                                        Action::None => {}
+                                    }),
+                            )
+                        }
                     }),
             )
             .children(pct.map(|pct| {

@@ -10,7 +10,7 @@ use std::time::Duration;
 use velopack::sources::GithubSource;
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
-pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
+pub const REPO: &str = "https://github.com/awildcoder69/rustyfiles";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
 
@@ -135,6 +135,8 @@ pub enum State {
     Downloading(String, u8),
     /// Downloaded: applied on restart (or at the next start anyway).
     Ready(String),
+    /// An upstream release was paused because it conflicted with our custom patches or failed CI.
+    Conflict(String, String),
     Failed(String),
 }
 
@@ -192,6 +194,43 @@ fn learn_importance(target: &str) {
         log::info!("update: {target} is an important update");
     }
     *IMPORTANT.lock().unwrap_or_else(|p| p.into_inner()) = important.then(|| target.to_string());
+}
+
+/// Issue label used by the fork's auto-sync workflow when an upstream release cannot be cleanly
+/// merged or built on top of our custom patches.
+pub const CONFLICT_LABEL: &str = "upstream-conflict";
+
+/// Returns `(title, html_url)` for the first open GitHub issue (skipping pull requests) in a
+/// JSON array returned by the issues API. Pure.
+fn parse_conflict_issue(json: &str) -> Option<(String, String)> {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()?
+        .as_array()?
+        .iter()
+        .find_map(|item| {
+            if item["pull_request"].is_object() {
+                return None;
+            }
+            let title = item["title"].as_str()?.trim();
+            let url = item["html_url"].as_str()?.trim();
+            (!title.is_empty() && url.starts_with("https://github.com/")).then(|| (title.to_string(), url.to_string()))
+        })
+}
+
+/// Checks the fork's GitHub issues for an open [`CONFLICT_LABEL`] warning when no newer clean
+/// release is waiting in Velopack. One request; failures are ignored. Blocking.
+fn open_conflict() -> Option<(String, String)> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(6))).http_status_as_error(false).build().into();
+    let api = format!("{}/issues?state=open&labels={CONFLICT_LABEL}&per_page=5", REPO.replace("https://github.com/", "https://api.github.com/repos/"));
+    let text = agent
+        .get(api)
+        .header("User-Agent", format!("rustyfiles/{}", version()))
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .ok()
+        .filter(|r| r.status() == 200)
+        .and_then(|mut r| r.body_mut().read_to_string().ok())?;
+    parse_conflict_issue(&text)
 }
 static PENDING: Mutex<Option<UpdateInfo>> = Mutex::new(None);
 /// The update a check found and did not download (`State::Available`), for the About page's Download button.
@@ -424,7 +463,12 @@ fn check_with(download: bool, quiet: bool) {
         }
         Some(Ok(_)) => {
             if !keep_waiting("up to date") {
-                set(State::UpToDate)
+                if let Some((title, url)) = open_conflict() {
+                    log::info!("update: paused by upstream conflict: {title} ({url})");
+                    set(State::Conflict(title, url));
+                } else {
+                    set(State::UpToDate);
+                }
             }
         }
         Some(Err(e)) => {
@@ -849,5 +893,29 @@ mod waiting_tests {
         // the local packages' names ("-local.N") and a leading v
         assert!(newer_than_waiting("v1.1.6", "1.1.5-local.4"));
         assert!(!newer_than_waiting("1.1.5-local.3", "1.1.5-local.4"));
+    }
+}
+
+#[cfg(test)]
+mod conflict_tests {
+    use super::parse_conflict_issue;
+
+    #[test]
+    fn picks_first_real_github_issue_and_skips_prs() {
+        let json = r#"[
+            {"title": "PR", "html_url": "https://github.com/awildcoder69/rustyfiles/pull/1", "pull_request": {}},
+            {"title": "Bad scheme", "html_url": "file:///C:/Windows/win.ini"},
+            {"title": "  Update v1.2.3 paused: patch conflict  ", "html_url": "https://github.com/awildcoder69/rustyfiles/issues/2"},
+            {"title": "Older", "html_url": "https://github.com/awildcoder69/rustyfiles/issues/1"}
+        ]"#;
+        assert_eq!(
+            parse_conflict_issue(json),
+            Some((
+                "Update v1.2.3 paused: patch conflict".to_string(),
+                "https://github.com/awildcoder69/rustyfiles/issues/2".to_string(),
+            ))
+        );
+        assert_eq!(parse_conflict_issue("[]"), None);
+        assert_eq!(parse_conflict_issue("not json"), None);
     }
 }
