@@ -1,0 +1,397 @@
+name: Sync Upstream and Release
+
+# Checks upstream gelenmedya/rustyfiles for new stable releases (vX.Y.Z).
+# When one arrives, performs a 3-way merge of upstream changes onto this fork's
+# custom patches while keeping .github/workflows unchanged (so standard
+# GITHUB_TOKEN can push without the workflow scope).
+#   - Clean merge + tests + x64 release build -> updates main, tags, publishes
+#     Velopack assets, and closes any open upstream-conflict issues.
+#   - Any merge conflict or test/build failure -> leaves main untouched, skips
+#     publishing, and opens an `upstream-conflict` issue that the app warns on.
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force_tag:
+        description: "Optional upstream tag to build/sync (e.g. v1.2.2)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-and-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FORCE_TAG: ${{ inputs.force_tag }}
+      UPSTREAM_URL: https://github.com/gelenmedya/rustyfiles.git
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      ref: ${{ steps.plan.outputs.ref }}
+      rebased: ${{ steps.plan.outputs.rebased }}
+      forced: ${{ steps.plan.outputs.forced }}
+      vpk_version: ${{ steps.plan.outputs.vpk_version }}
+      release_yml_changed: ${{ steps.plan.outputs.release_yml_changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Check upstream and merge cleanly
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+          out action none
+          out rebased false
+          out forced false
+          out vpk_version 1.2.161
+          out release_yml_changed false
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ ! -f .fork-base ]; then
+            echo "Missing .fork-base on main." >&2
+            exit 1
+          fi
+          BASE="$(tr -d '[:space:]' < .fork-base)"
+          if [ -z "$BASE" ]; then
+            echo ".fork-base is empty." >&2
+            exit 1
+          fi
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "$UPSTREAM_URL"
+
+          FORCED="false"
+          TRIMMED_FORCE="$(printf '%s' "${FORCE_TAG:-}" | tr -d '[:space:]')"
+          if [ -n "$TRIMMED_FORCE" ]; then
+            if ! printf '%s' "$TRIMMED_FORCE" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "Invalid force_tag: $TRIMMED_FORCE" >&2
+              exit 1
+            fi
+            TAG="$TRIMMED_FORCE"
+            FORCED="true"
+            out forced true
+          else
+            TAG="$(git ls-remote --tags --refs upstream 'refs/tags/v*' \
+              | awk '{print $2}' \
+              | sed 's|^refs/tags/||' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V \
+              | tail -n 1 || true)"
+          fi
+
+          if [ -z "$TAG" ]; then
+            echo "No matching stable upstream tag found."
+            exit 0
+          fi
+
+          VER="${TAG#v}"
+          out tag "$TAG"
+          out version "$VER"
+          echo "Fork base: $BASE | Target upstream tag: $TAG | Forced: $FORCED"
+
+          if [ "$FORCED" != "true" ]; then
+            if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              echo "Release $TAG already exists on fork; nothing to do."
+              exit 0
+            fi
+            OLDER="$(printf '%s\n%s\n' "$BASE" "$TAG" | sort -V | head -n 1)"
+            if [ "$TAG" != "$BASE" ] && [ "$OLDER" = "$TAG" ]; then
+              echo "Target $TAG is older than base $BASE; skipping."
+              exit 0
+            fi
+            EXISTING_ISSUE="$(gh issue list --repo "${{ github.repository }}" --label upstream-conflict --state open --json title --jq ".[] | select(.title | contains(\"$TAG\")) | .title" || true)"
+            if [ -n "$EXISTING_ISSUE" ]; then
+              echo "Open upstream-conflict issue already exists for $TAG: $EXISTING_ISSUE"
+              exit 0
+            fi
+          fi
+
+          if [ "$TAG" = "$BASE" ]; then
+            git fetch --no-tags --depth=1 --force upstream \
+              "refs/tags/${BASE}:refs/upstream-tags/${BASE}"
+          else
+            git fetch --no-tags --depth=1 --force upstream \
+              "refs/tags/${BASE}:refs/upstream-tags/${BASE}" \
+              "refs/tags/${TAG}:refs/upstream-tags/${TAG}"
+          fi
+
+          VPK_VER="$(git show "refs/upstream-tags/${TAG}:.github/workflows/release.yml" 2>/dev/null \
+            | grep -Eo 'vpk --version [0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | awk '{print $3}' || true)"
+          if [ -n "$VPK_VER" ]; then
+            out vpk_version "$VPK_VER"
+          fi
+
+          if [ "$TAG" = "$BASE" ]; then
+            echo "Already on $BASE; building directly from main."
+            out action build
+            out ref main
+            exit 0
+          fi
+
+          if ! git diff --quiet "refs/upstream-tags/${BASE}^{tree}" "refs/upstream-tags/${TAG}^{tree}" -- .github/workflows/release.yml 2>/dev/null; then
+            out release_yml_changed true
+          fi
+
+          # Replace .github/workflows in both upstream trees with origin/main's
+          # workflows so the 3-way merge never modifies .github/workflows.
+          replace_workflows() {
+            local src_ref="$1"
+            local msg="$2"
+            local tmp_idx
+            tmp_idx="$(mktemp)"
+            rm -f "$tmp_idx"
+            GIT_INDEX_FILE="$tmp_idx" git read-tree "${src_ref}^{tree}"
+            GIT_INDEX_FILE="$tmp_idx" git rm -r -q --cached --ignore-unmatch .github/workflows
+            GIT_INDEX_FILE="$tmp_idx" git read-tree --prefix=.github/workflows/ 'origin/main^{tree}:.github/workflows'
+            local new_tree
+            new_tree="$(GIT_INDEX_FILE="$tmp_idx" git write-tree)"
+            rm -f "$tmp_idx"
+            git commit-tree "$new_tree" -m "$msg"
+          }
+
+          B_NW="$(replace_workflows "refs/upstream-tags/${BASE}" "upstream base ${BASE}")"
+          U_NW="$(replace_workflows "refs/upstream-tags/${TAG}" "upstream target ${TAG}")"
+
+          RC=0
+          git merge-tree --write-tree --name-only --messages --merge-base="$B_NW" origin/main "$U_NW" >/tmp/merge.out 2>/tmp/merge.err || RC=$?
+
+          if [ "$RC" -eq 1 ]; then
+            echo "Merge conflicts detected when applying $BASE -> $TAG onto origin/main."
+            CONFLICT_FILES="$(awk 'NR==1{next} /^$/{exit} {print}' /tmp/merge.out)"
+            CONFLICT_MSGS="$(awk 'NR==1{next} /^$/{p=1;next} p{print}' /tmp/merge.out)"
+
+            gh label create upstream-conflict --repo "${{ github.repository }}" --color D93F0B --description "Upstream RustyFiles update paused due to conflict or build failure" --force >/dev/null 2>&1 || true
+            EXISTING_ISSUE="$(gh issue list --repo "${{ github.repository }}" --label upstream-conflict --state open --json title --jq ".[] | select(.title | contains(\"$TAG\")) | .title" || true)"
+            if [ -z "$EXISTING_ISSUE" ]; then
+              {
+                echo "Automatic update from \`$BASE\` to upstream \`$TAG\` was paused because one or more files conflicted with your custom patches."
+                echo ""
+                echo "Your installed copy will stay on the current patched version until this is resolved. No release was published."
+                echo ""
+                echo "### Conflicting files"
+                echo '```text'
+                printf '%s\n' "${CONFLICT_FILES:-"(see details below)"}"
+                echo '```'
+                if [ -n "$CONFLICT_MSGS" ]; then
+                  echo ""
+                  echo "### Details"
+                  echo '```text'
+                  printf '%s\n' "$CONFLICT_MSGS"
+                  echo '```'
+                fi
+                echo ""
+                echo "### How to resolve locally"
+                echo '```powershell'
+                echo "git fetch origin"
+                echo "git fetch upstream --tags"
+                echo "git checkout main"
+                echo "git reset --hard origin/main"
+                echo "# Apply upstream diff ($BASE -> $TAG) and resolve conflicts"
+                echo "git diff refs/tags/$BASE refs/tags/$TAG -- ':!.github/workflows' | git apply --3way"
+                echo "# After resolving conflicts, set .fork-base to $TAG, commit, push main,"
+                echo "# then run the 'Sync Upstream and Release' workflow manually."
+                echo '```'
+                echo ""
+                echo "Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+              } > /tmp/issue.md
+              gh issue create --repo "${{ github.repository }}" --title "Update $TAG paused: patch conflict" --label upstream-conflict --body-file /tmp/issue.md
+            fi
+            out action conflict
+            exit 0
+          elif [ "$RC" -ne 0 ]; then
+            cat /tmp/merge.err >&2
+            exit "$RC"
+          fi
+
+          TREE="$(head -n 1 /tmp/merge.out)"
+          git diff --quiet 'origin/main^{tree}' "$TREE" -- .github/workflows
+
+          git checkout -B "sync/$TAG" origin/main
+          git read-tree --reset -u "$TREE"
+          printf '%s\n' "$TAG" > .fork-base
+          git add -A
+          git commit --allow-empty -m "Sync upstream $TAG (base $BASE -> $TAG)"
+          git push --force origin "HEAD:refs/heads/sync/$TAG"
+
+          out action build
+          out ref "sync/$TAG"
+          out rebased true
+
+  build-and-release:
+    needs: sync
+    if: needs.sync.outputs.action == 'build'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.sync.outputs.tag }}
+      VER: ${{ needs.sync.outputs.version }}
+      REBASED: ${{ needs.sync.outputs.rebased }}
+      FORCED: ${{ needs.sync.outputs.forced }}
+      VPK_VER: ${{ needs.sync.outputs.vpk_version }}
+      RELEASE_YML_CHANGED: ${{ needs.sync.outputs.release_yml_changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.ref }}
+          fetch-depth: 0
+
+      - name: Note upstream release.yml change
+        if: needs.sync.outputs.release_yml_changed == 'true'
+        shell: pwsh
+        run: |
+          "::warning::Upstream .github/workflows/release.yml changed in $env:TAG. Review upstream release.yml if packaging changes are needed." | Write-Host
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: release-x64
+
+      - name: Run targeted tests
+        shell: pwsh
+        run: |
+          cargo test --locked -p rf-win -- sysstatus::toggles dock::monitors
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p rf-app --lib -- dock::cc_model dock::host dock::control dock::autohide_monitors_card dock_page the_dock_page i18n::tests installer::conflict_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build x64 release
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage program files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory publish, launcher/x64 -Force | Out-Null
+          $a = 'target/release'
+          Copy-Item "$a/rustyfiles.exe", "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", "$a/rustyfiles-elevated.exe", "$a/rustyfiles_dialog.dll", LICENSE publish
+          Copy-Item "$a/rustyfiles-launcher.exe" launcher/x64/
+
+      - name: Install vpk
+        shell: pwsh
+        run: |
+          dotnet tool install -g vpk --version $env:VPK_VER
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Previous release (for delta updates)
+        if: needs.sync.outputs.forced != 'true'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          vpk download github --repoUrl "https://github.com/${{ github.repository }}" --token $env:GH_TOKEN
+
+      - name: Pack x64
+        shell: pwsh
+        run: |
+          $ws = '${{ github.workspace }}'
+          vpk pack -u rustyfiles -v $env:VER -p publish -e rustyfiles.exe --packTitle rustyfiles --packAuthors "Özer Güzel" -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor "#ff6a1a" --signParallel 1 --signTemplate "powershell -NoProfile -ExecutionPolicy Bypass -File $ws/scripts/vpk-sign.ps1 $ws/launcher/x64/rustyfiles-launcher.exe {{file}}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check that our launcher was packed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = [IO.Compression.ZipFile]::OpenRead((Resolve-Path 'Releases/rustyfiles-win-Portable.zip'))
+          try {
+            $e = $z.Entries | Where-Object FullName -eq 'rustyfiles.exe'
+            if (-not $e) { throw 'rustyfiles.exe missing from portable zip' }
+            $tmp = New-TemporaryFile
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $tmp.FullName, $true)
+          } finally {
+            $z.Dispose()
+          }
+          $a = (Get-FileHash $tmp.FullName).Hash
+          $b = (Get-FileHash 'launcher/x64/rustyfiles-launcher.exe').Hash
+          if ($a -ne $b) { throw 'Releases/rustyfiles-win-Portable.zip: root rustyfiles.exe is not our launcher' }
+          Write-Host 'Releases/rustyfiles-win-Portable.zip: root rustyfiles.exe matches launcher'
+
+      - name: Promote main and tag
+        shell: pwsh
+        run: |
+          if ($env:REBASED -eq 'true') {
+            git push origin HEAD:refs/heads/main
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if ($env:FORCED -eq 'true') {
+            gh release view $env:TAG --repo "${{ github.repository }}" 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              gh release delete $env:TAG --repo "${{ github.repository }}" --yes
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          git tag -f $env:TAG HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git push --force origin "refs/tags/$env:TAG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:REBASED -eq 'true') {
+            git push origin --delete "sync/$env:TAG"
+            if ($LASTEXITCODE -ne 0) { Write-Warning "Could not delete scratch branch sync/$env:TAG" }
+          }
+
+      - name: Publish release
+        shell: pwsh
+        run: |
+          vpk upload github --repoUrl "https://github.com/${{ github.repository }}" --token $env:GH_TOKEN --publish --releaseName "rustyfiles $env:VER" --tag $env:TAG
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Close resolved conflict issues
+        shell: pwsh
+        run: |
+          $raw = gh issue list --repo "${{ github.repository }}" --label upstream-conflict --state open --json number
+          if ($LASTEXITCODE -eq 0 -and $raw) {
+            foreach ($issue in ($raw | ConvertFrom-Json)) {
+              gh issue close $issue.number --repo "${{ github.repository }}" --comment "Resolved by $env:TAG release."
+            }
+          }
+
+      - name: Report build or test failure
+        if: failure()
+        shell: pwsh
+        run: |
+          if ($env:REBASED -eq 'true') {
+            git push origin --delete "sync/$env:TAG" 2>$null | Out-Null
+          }
+          gh label create upstream-conflict --repo "${{ github.repository }}" --color D93F0B --description "Upstream RustyFiles update paused due to conflict or build failure" --force 2>$null | Out-Null
+          $raw = gh issue list --repo "${{ github.repository }}" --label upstream-conflict --state open --json title
+          $existing = $null
+          if ($LASTEXITCODE -eq 0 -and $raw) {
+            $existing = ($raw | ConvertFrom-Json) | Where-Object { $_.title -like "*$env:TAG*" }
+          }
+          if (-not $existing) {
+            $body = @(
+              "Automatic update to upstream ``$env:TAG`` merged cleanly, but tests, build, or packaging failed."
+              ""
+              "``main`` was left untouched and no release was published, so your installed copy will stay on the current patched version."
+              ""
+              "Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            ) -join "`n"
+            $body | gh issue create --repo "${{ github.repository }}" --title "Update $env:TAG paused: build/test failed" --label upstream-conflict --body-file -
+          }
