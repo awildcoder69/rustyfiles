@@ -124,6 +124,8 @@ fn hidden(part: &str, cx: &App) -> bool {
 const JOIN_WAIT: Duration = Duration::from_secs(16);
 /// How long a Bluetooth device's row says "connecting" or "disconnecting" after its sound was asked to.
 const BT_WAIT: Duration = Duration::from_secs(8);
+/// How long a freshly clicked Dark Mode / Power Mode state is held against stale background poll snapshots.
+const QUICK_PENDING: Duration = Duration::from_secs(2);
 
 /// What a click on a tile does: opens its detail in the panel, or a page of Windows.
 #[derive(Clone, Copy)]
@@ -194,6 +196,8 @@ pub struct CcView {
     /// Windows' dark mode and power mode as last read (a press on their buttons changes them here at once).
     dark: bool,
     power: Option<PowerMode>,
+    dark_ask: Option<(bool, Instant)>,
+    power_ask: Option<(PowerMode, Instant)>,
     wifi: Option<WifiSnapshot>,
     bluetooth: Option<BluetoothSnapshot>,
     battery: Option<BatterySnapshot>,
@@ -310,6 +314,8 @@ impl CcView {
             in_use: InUse::default(),
             dark: false,
             power: None,
+            dark_ask: None,
+            power_ask: None,
             wifi: None,
             bluetooth: None,
             battery: None,
@@ -558,6 +564,10 @@ impl CcView {
         self.mute_ask = None;
         self.mic_drag = None;
         self.mic_mute_ask = None;
+        self.mixer_drag = None;
+        self.wheel_rest = 0.0;
+        self.dark_ask = None;
+        self.power_ask = None;
         self.reported = self.height(cx);
         self.start_live(cx);
         cx.notify();
@@ -610,6 +620,7 @@ impl CcView {
         self.unfold = Unfold::folded();
         self._unfold = None;
         self.drag = None;
+        self.mixer_drag = None;
         self._volume_chime = None;
         cx.notify();
     }
@@ -638,7 +649,7 @@ impl CcView {
             // the one that is out folds back; one that is folding back and is pressed again turns round
             Some(d) if d == kind => self.unfold.go(!self.unfold.opening(), now, animate),
             // another tile's list is out in the same place: the list changes, the place stays
-            Some(d) if d != Detail::Outputs && kind != Detail::Outputs && d != Detail::Mixer && kind != Detail::Mixer => {
+            Some(d) if d.upwards() == kind.upwards() => {
                 self.detail = Some(kind);
                 self.unfold.go(true, now, animate);
             }
@@ -945,8 +956,24 @@ impl CcView {
             }
             Ev::Seen(using, dark, power) => {
                 self.in_use = using;
-                self.dark = dark;
-                self.power = power;
+                if let Some((want, at)) = self.dark_ask
+                    && at.elapsed() < QUICK_PENDING
+                    && dark != want
+                {
+                    self.dark = want;
+                } else {
+                    self.dark_ask = None;
+                    self.dark = dark;
+                }
+                if let Some((want, at)) = self.power_ask
+                    && at.elapsed() < QUICK_PENDING
+                    && power != Some(want)
+                {
+                    self.power = Some(want);
+                } else {
+                    self.power_ask = None;
+                    self.power = power;
+                }
             }
             // (Windows has said what was pressed for: the pressed state has done its work)
             Ev::Wifi(w) => {
@@ -1007,14 +1034,35 @@ impl CcView {
         match q {
             Quick::Dark => {
                 self.dark = !self.dark;
+                self.dark_ask = Some((self.dark, Instant::now()));
                 toggles::set_dark(self.dark);
             }
             Quick::Awake => toggles::set_awake(!toggles::is_awake()),
             Quick::Power => {
-                if let Some(next) = self.power.map(toggles::next_mode)
-                    && toggles::set_power_mode(next)
-                {
+                if let Some(next) = self.power.map(toggles::next_mode) {
                     self.power = Some(next);
+                    self.power_ask = Some((next, Instant::now()));
+                    cx.spawn(async move |this, cx| {
+                        let actual = cx
+                            .background_executor()
+                            .spawn(async move {
+                                if toggles::set_power_mode(next) {
+                                    None
+                                } else {
+                                    Some(toggles::power_mode())
+                                }
+                            })
+                            .await;
+                        if let Some(real) = actual {
+                            let _ = this.update(cx, |me, cx| {
+                                me.power_ask = None;
+                                me.power = real;
+                                me.refit(cx);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
                 }
             }
             // (Windows' own "project" panel is a program of Windows: started, and ours gets out of its way)

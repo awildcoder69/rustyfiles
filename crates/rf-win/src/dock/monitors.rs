@@ -30,6 +30,21 @@ pub struct Display {
     pub primary: bool,
 }
 
+/// Hardware-backed monitor identity for UI display and per-monitor preferences.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayIdentity {
+    /// GDI device name (`\\.\DISPLAY1`), matching `Display::name`.
+    pub name: String,
+    /// Stable per-monitor key persisted in settings (`monitorDevicePath`, or `name` fallback).
+    pub key: String,
+    /// Friendly EDID monitor name (may be empty for laptop built-in panels).
+    pub friendly_name: String,
+    /// True when hardware output technology is internal/embedded (laptop screen).
+    pub internal: bool,
+    pub info: MonitorInfo,
+    pub primary: bool,
+}
+
 /// Every monitor now, the primary one first and the others in reading order (left to right, then top to bottom), so that the order of
 /// the docks does not depend on the order Windows happens to list them in. Empty when they cannot be listed.
 pub fn displays() -> Vec<Display> {
@@ -98,6 +113,160 @@ pub fn monitor_of_window(hwnd: isize) -> Option<isize> {
 /// The primary monitor first, the others left to right and then top to bottom (ties by name).
 pub fn order(list: &mut [Display]) {
     list.sort_by(|a, b| b.primary.cmp(&a.primary).then(a.info.rect.left.cmp(&b.info.rect.left)).then(a.info.rect.top.cmp(&b.info.rect.top)).then(a.name.cmp(&b.name)));
+}
+
+#[derive(Clone, Debug)]
+struct PathMeta {
+    gdi_name: String,
+    key: String,
+    friendly_name: String,
+    internal: bool,
+}
+
+fn trim_wide(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+fn active_path_meta() -> Vec<PathMeta> {
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+        QueryDisplayConfig,
+    };
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+
+    let mut paths = Vec::<DISPLAYCONFIG_PATH_INFO>::new();
+    let mut modes = Vec::<DISPLAYCONFIG_MODE_INFO>::new();
+    let mut ok = false;
+    for _ in 0..3 {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) } != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
+        modes.resize(mode_count as usize, DISPLAYCONFIG_MODE_INFO::default());
+        let rc = unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut path_count, paths.as_mut_ptr(), &mut mode_count, modes.as_mut_ptr(), None) };
+        if rc == ERROR_SUCCESS {
+            paths.truncate(path_count as usize);
+            ok = true;
+            break;
+        }
+        if rc != ERROR_INSUFFICIENT_BUFFER {
+            return Vec::new();
+        }
+    }
+    if !ok {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for path in &paths {
+        let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } != ERROR_SUCCESS.0 as i32 {
+            continue;
+        }
+        let gdi_name = trim_wide(&src.viewGdiDeviceName);
+        if gdi_name.is_empty() {
+            continue;
+        }
+
+        let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        let (friendly_name, device_path, tech) = if unsafe { DisplayConfigGetDeviceInfo(&mut tgt.header) } == ERROR_SUCCESS.0 as i32 {
+            (trim_wide(&tgt.monitorFriendlyDeviceName), trim_wide(&tgt.monitorDevicePath), tgt.outputTechnology)
+        } else {
+            (String::new(), String::new(), path.targetInfo.outputTechnology)
+        };
+        let internal = matches!(
+            tech,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+                | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+                | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+                | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
+        );
+        let key = if device_path.is_empty() { gdi_name.clone() } else { device_path };
+        out.push(PathMeta { gdi_name, key, friendly_name, internal });
+    }
+    out
+}
+
+/// Every active monitor in canonical order, paired with its hardware-stable device key and internal/external classification.
+pub fn display_identities() -> Vec<DisplayIdentity> {
+    let meta = active_path_meta();
+    displays()
+        .into_iter()
+        .map(|d| {
+            let found = meta.iter().find(|m| m.gdi_name.eq_ignore_ascii_case(&d.name));
+            let (key, friendly_name, internal) = match found {
+                Some(m) => (m.key.clone(), m.friendly_name.clone(), m.internal),
+                None => (d.name.clone(), String::new(), false),
+            };
+            DisplayIdentity { name: d.name, key, friendly_name, internal, info: d.info, primary: d.primary }
+        })
+        .collect()
+}
+
+/// Whether Dock auto-hide is active on a monitor identified by `key`.
+/// Empty `selected` means all monitors auto-hide whenever `autohide` is true.
+pub fn autohide_enabled_on(autohide: bool, selected: &[String], key: &str) -> bool {
+    if !autohide {
+        return false;
+    }
+    if selected.is_empty() {
+        return true;
+    }
+    selected.iter().any(|k| k.eq_ignore_ascii_case(key))
+}
+
+/// Updates `(dock_autohide, dock_autohide_monitors)` when the user toggles one monitor's auto-hide switch.
+pub fn toggled_autohide_monitors(
+    currently_autohiding: bool,
+    selected: &[String],
+    all_connected_keys: &[String],
+    target_key: &str,
+    turn_on: bool,
+) -> (bool, Vec<String>) {
+    let mut current: Vec<String> = if !currently_autohiding {
+        Vec::new()
+    } else if selected.is_empty() {
+        all_connected_keys.to_vec()
+    } else {
+        selected.to_vec()
+    };
+    if turn_on {
+        if !current.iter().any(|k| k.eq_ignore_ascii_case(target_key)) {
+            current.push(target_key.to_string());
+        }
+        let all_on = all_connected_keys.len() > 1
+            && current.len() == all_connected_keys.len()
+            && all_connected_keys.iter().all(|c| current.iter().any(|k| k.eq_ignore_ascii_case(c)));
+        if all_on { (true, Vec::new()) } else { (true, current) }
+    } else {
+        current.retain(|k| !k.eq_ignore_ascii_case(target_key));
+        if current.is_empty() { (false, Vec::new()) } else { (true, current) }
+    }
 }
 
 // ---------------------------------------------------------------- which docks there are
@@ -471,6 +640,40 @@ mod tests {
         assert!(list.iter().all(|d| !d.name.is_empty() && d.info.rect.width() > 0 && d.info.scale() > 0.5));
         let names: std::collections::HashSet<_> = list.iter().map(|d| &d.name).collect();
         assert_eq!(names.len(), list.len(), "device names are unique");
+    }
+
+    #[test]
+    fn this_pcs_display_identities_are_populated() {
+        let list = display_identities();
+        assert!(!list.is_empty());
+        for d in &list {
+            eprintln!("DISPLAY_ID name={:?} key={:?} friendly={:?} internal={} primary={} rect={}x{}", d.name, d.key, d.friendly_name, d.internal, d.primary, d.info.rect.width(), d.info.rect.height());
+            assert!(!d.key.is_empty());
+        }
+    }
+
+    #[test]
+    fn per_monitor_autohide_rules_handle_all_single_and_empty() {
+        assert!(!autohide_enabled_on(false, &[], "k1"));
+        assert!(!autohide_enabled_on(false, &["k1".into()], "k1"));
+        assert!(autohide_enabled_on(true, &[], "k1"));
+        assert!(autohide_enabled_on(true, &[], "k2"));
+        assert!(autohide_enabled_on(true, &["K1".into()], "k1"), "case-insensitive key match");
+        assert!(!autohide_enabled_on(true, &["k1".into()], "k2"));
+
+        let connected = vec!["k_ext".to_string(), "k_lap".to_string()];
+        // From all (empty), turning off k_ext narrows to [k_lap].
+        assert_eq!(toggled_autohide_monitors(true, &[], &connected, "k_ext", false), (true, vec!["k_lap".into()]));
+        // Re-enabling k_ext when multiple monitors are connected collapses back to all (empty).
+        assert_eq!(toggled_autohide_monitors(true, &["k_lap".into()], &connected, "k_ext", true), (true, Vec::new()));
+        // Turning off the last monitor turns auto-hide off completely.
+        assert_eq!(toggled_autohide_monitors(true, &["k_lap".into()], &connected, "k_lap", false), (false, Vec::new()));
+        // While undocked (only 1 connected), enabling the explicit key keeps it explicit instead of collapsing to all.
+        assert_eq!(toggled_autohide_monitors(true, &["k_lap".into()], &["k_lap".into()], "k_lap", true), (true, vec!["k_lap".into()]));
+        // When auto-hide is off, enabling a single monitor enables auto-hide for ONLY that monitor.
+        assert_eq!(toggled_autohide_monitors(false, &[], &connected, "k_lap", true), (true, vec!["k_lap".into()]));
+        assert_eq!(toggled_autohide_monitors(false, &["k_ext".into()], &connected, "k_lap", true), (true, vec!["k_lap".into()]));
+        assert_eq!(toggled_autohide_monitors(false, &[], &["k_lap".into()], "k_lap", true), (true, vec!["k_lap".into()]));
     }
 
     // ---- what a dock holds

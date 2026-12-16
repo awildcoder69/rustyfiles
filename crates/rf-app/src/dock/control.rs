@@ -201,6 +201,8 @@ pub struct Keys {
     pub preview_size: u8,
     /// Transparent desktop cover + shell-mode wallpaper host (issues #1310, #961, #332): must reach the running cover immediately.
     pub desktop_live_wallpaper: bool,
+    /// Auto-hide state & per-monitor selection: toggling auto-hide or a monitor switch must reload the running dock immediately.
+    pub autohide: (bool, bool, u8, bool, Vec<String>),
 }
 
 impl Keys {
@@ -248,6 +250,7 @@ impl Keys {
             corner_radius: s.dock_corner_radius,
             preview_size: s.dock_preview_size,
             desktop_live_wallpaper: s.desktop_live_wallpaper,
+            autohide: (s.dock_autohide, s.dock_autohide_windows, s.dock_autohide_delay, s.dock_autohide_slide, s.dock_autohide_monitors.clone()),
         }
     }
 }
@@ -492,7 +495,7 @@ mod tests {
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, apps_left: false, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, start_recommended: true, start_grow: true, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new()), shell: [false; 5], corner_radius: 24, preview_size: 100, desktop_live_wallpaper: false }
+        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, apps_left: false, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, start_recommended: true, start_grow: true, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new()), shell: [false; 5], corner_radius: 24, preview_size: 100, desktop_live_wallpaper: false, autohide: (false, false, 9, false, Vec::new()) }
     }
 
     #[test]

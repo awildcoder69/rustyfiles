@@ -1504,6 +1504,9 @@ pub struct Settings {
     /// With auto-hide on: the dock slides down over the screen's edge and back up instead of vanishing and appearing at once (off).
     /// Pa.One1 on Discord, 2026-12-05: "Transitions (slide down) in autohide".
     pub dock_autohide_slide: bool,
+    /// Stable monitor keys (`DisplayIdentity::key`) on which auto-hide runs; empty means all monitors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dock_autohide_monitors: Vec<String>,
     /// With a dock on every monitor: the Start button is on the main screen's dock only, and Start (its button, the Windows key, the
     /// corner, a search) always opens there (off; issue 907, as Windows' taskbar can be set).
     pub dock_start_main_only: bool,
@@ -2034,6 +2037,7 @@ impl Default for Settings {
             dock_autohide_windows: false,
             dock_autohide_delay: 9,
             dock_autohide_slide: false,
+            dock_autohide_monitors: Vec::new(),
             dock_start_main_only: false,
             dock_calendar_url: String::new(),
             dock_opaque: false,

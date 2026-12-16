@@ -821,6 +821,15 @@ pub(crate) fn page(p: &Palette, s: &Settings, size_slider: Option<AnyElement>, s
                 let live = Needs::DockOn.met(s) && s.dock_own_control_centre;
                 out.push(crate::dock::cc_card::card(p, s, live).into_any_element());
             }
+            // which screens auto-hide the Dock: per-monitor list card right under `dock_autohide_slide`
+            if e.field == "dock_autohide_slide" {
+                let live = Needs::DockOn.met(s);
+                out.push(
+                    crate::dock::autohide_monitors_card::card(p, s, live)
+                        .when(!live, |d| d.child(note_line(p, Needs::DockOn.reason(), false)))
+                        .into_any_element(),
+                );
+            }
             // the right island's own buttons, their order and which are shown: a list, so a card of its own (`dock/status_card.rs`) at
             // the end of the right island's section; dimmed and inert with its line while the Dock is off, like the entries
             if e.field == "dock_clock_seconds" {
@@ -1162,7 +1171,7 @@ mod tests {
                 // its own at the end of the right island's section, `dock/status_card.rs`, added by `page` above)
                 // (`dock_cc_hidden` is on this page too: what our control centre shows, a card of its own: `dock/cc_card.rs`)
                 // (`dock_side_same`, `dock_side_size` live in the side-islands size card right under `dock_size`: `dock/side_card.rs`)
-                let own_cards = ["dock_weather_location", "dock_status_order", "dock_status_hidden", "dock_cc_hidden", "dock_side_same", "dock_side_size"];
+                let own_cards = ["dock_weather_location", "dock_status_order", "dock_status_hidden", "dock_cc_hidden", "dock_side_same", "dock_side_size", "dock_autohide_monitors"];
                 let ours = (name.starts_with("dock_") || name.starts_with("shell_")) && name != "shell_submenu" && !overrides.contains(&name) && !own_cards.contains(&name) && name != "dock_one_switch" && name != "dock_hide_places";
                 (ours && rest.contains(':') && !rest.contains('(')).then(|| name.to_string())
             })
@@ -1438,11 +1447,11 @@ mod tests {
         let p = Palette::light();
         let s = Settings { dock_enabled: true, ..Default::default() };
         let sections = grouped(&all).len();
-        let extras = usize::from(parts::held_off_line(&s).is_some()) + crate::dock::weather_card::cards(&p, &s).len() + 2;
+        let extras = usize::from(parts::held_off_line(&s).is_some()) + crate::dock::weather_card::cards(&p, &s).len() + 3;
         let ungrouped = 1 + sections + all.len() + extras;
         assert_eq!(page(&p, &s, None, None).len(), ungrouped, "every entry is a row of its own: the style is no longer drawn inside the backdrop's card");
         let off = Settings { dock_enabled: false, ..Default::default() };
-        let off_extras = usize::from(parts::held_off_line(&off).is_some()) + crate::dock::weather_card::cards(&p, &off).len() + 2;
+        let off_extras = usize::from(parts::held_off_line(&off).is_some()) + crate::dock::weather_card::cards(&p, &off).len() + 3;
         assert_eq!(page(&p, &off, None, None).len(), 1 + sections + all.len() + off_extras);
     }
 }

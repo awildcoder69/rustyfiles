@@ -13,7 +13,7 @@
 //!   version 1709; they are looked up when first needed, so a Windows without them only has no such button. A power plan that
 //!   has no overlays (High performance, Ultimate) answers the reading with an error, and the button is left out too.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::mpsc::{Sender, channel};
 
 use windows::Win32::Foundation::{HMODULE, LPARAM, WPARAM};
@@ -135,26 +135,48 @@ pub fn next_mode(now: PowerMode) -> PowerMode {
 
 type OverlayCall = unsafe extern "system" fn(*mut GUID) -> u32;
 
-/// One of `powrprof.dll`'s two calls, looked up by name (see the module docs).
-fn overlay_call(name: windows::core::PCSTR) -> Option<OverlayCall> {
-    unsafe {
-        let lib: HMODULE = LoadLibraryW(w!("powrprof.dll")).ok()?;
-        let f = GetProcAddress(lib, name)?;
-        // SAFETY: both exports take one pointer to a GUID and return a Win32 error code
-        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, OverlayCall>(f))
-    }
+struct OverlayApi {
+    get_actual: Option<OverlayCall>,
+    get_effective: Option<OverlayCall>,
+    set_active: Option<OverlayCall>,
+}
+
+fn overlay_api() -> &'static OverlayApi {
+    static API: OnceLock<OverlayApi> = OnceLock::new();
+    API.get_or_init(|| {
+        let lookup = |lib: HMODULE, name: windows::core::PCSTR| -> Option<OverlayCall> {
+            let f = unsafe { GetProcAddress(lib, name) }?;
+            // SAFETY: all three exports take one pointer to a GUID and return a Win32 error code.
+            Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, OverlayCall>(f) })
+        };
+        let Ok(lib) = (unsafe { LoadLibraryW(w!("powrprof.dll")) }) else {
+            return OverlayApi { get_actual: None, get_effective: None, set_active: None };
+        };
+        OverlayApi {
+            get_actual: lookup(lib, s!("PowerGetActualOverlayScheme")),
+            get_effective: lookup(lib, s!("PowerGetEffectiveOverlayScheme")),
+            set_active: lookup(lib, s!("PowerSetActiveOverlayScheme")),
+        }
+    })
 }
 
 /// The power mode now; `None` where Windows has none to tell (see the module docs).
+/// Queries `PowerGetActualOverlayScheme` first (the user-selected mode), falling back to
+/// `PowerGetEffectiveOverlayScheme` if unavailable or failing.
 pub fn power_mode() -> Option<PowerMode> {
-    let read = overlay_call(s!("PowerGetEffectiveOverlayScheme"))?;
-    let mut overlay = GUID::zeroed();
-    (unsafe { read(&mut overlay) } == 0).then(|| mode_of(&overlay))
+    let api = overlay_api();
+    for read in [api.get_actual, api.get_effective].into_iter().flatten() {
+        let mut overlay = GUID::zeroed();
+        if unsafe { read(&mut overlay) } == 0 {
+            return Some(mode_of(&overlay));
+        }
+    }
+    None
 }
 
 /// The user pressed the button: asks Windows for that power mode. True when Windows took it.
 pub fn set_power_mode(mode: PowerMode) -> bool {
-    let Some(write) = overlay_call(s!("PowerSetActiveOverlayScheme")) else { return false };
+    let Some(write) = overlay_api().set_active else { return false };
     let mut overlay = overlay_of(mode);
     let code = unsafe { write(&mut overlay) };
     if code != 0 {

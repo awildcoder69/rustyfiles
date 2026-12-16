@@ -39,6 +39,7 @@
 
 pub mod actions;
 mod app_menu;
+pub(crate) mod autohide_monitors_card;
 mod backdrop;
 mod band_backdrop;
 mod snow_strip;

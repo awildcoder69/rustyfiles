@@ -116,6 +116,8 @@ pub struct Prefs {
     pub start_main_only: bool,
     /// The dock hides at the bottom edge until the pointer reaches it.
     pub autohide: bool,
+    /// Stable monitor keys (`DisplayIdentity::key`) that auto-hide; empty means all monitors.
+    pub autohide_monitors: Vec<String>,
     /// The islands on a solid fill, without glass.
     pub opaque: bool,
     /// The islands' corner radius (logical px).
@@ -143,6 +145,7 @@ impl Prefs {
             search: s.dock_search,
             start_main_only: s.dock_start_main_only,
             autohide: s.dock_autohide,
+            autohide_monitors: s.dock_autohide_monitors.clone(),
             opaque: s.dock_opaque || s.dock_performance,
             radius: s.dock_corner_radius,
         }
@@ -151,6 +154,16 @@ impl Prefs {
     /// Whether the dock keeps windows from going under it: never while it hides itself (it comes up over them).
     pub fn reserves(&self) -> bool {
         self.reserve && !self.autohide
+    }
+
+    /// Whether auto-hide is enabled for the monitor identified by `key`.
+    pub fn autohides_key(&self, key: &str) -> bool {
+        monitors::autohide_enabled_on(self.autohide, &self.autohide_monitors, key)
+    }
+
+    /// Whether the dock reserves space on the monitor identified by `key`.
+    pub fn reserves_for(&self, key: &str) -> bool {
+        self.reserve && !self.autohides_key(key)
     }
 }
 
@@ -189,7 +202,7 @@ pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
         side_size: old.side_same != new.side_same || old.side_size != new.side_size,
         status: old.status != new.status || old.position != new.position,
         search: old.search != new.search || old.start_main_only != new.start_main_only || old.position != new.position,
-        autohide: old.autohide != new.autohide,
+        autohide: old.autohide != new.autohide || old.autohide_monitors != new.autohide_monitors,
         opaque: old.opaque != new.opaque,
     }
 }
@@ -293,6 +306,8 @@ struct Dock {
     /// The monitor as this dock was last placed for. The home dock's is only kept for the rectangle lists; it asks the system watcher for
     /// its area (the band) every time.
     monitor: MonitorInfo,
+    /// Hardware-stable identity key of this dock's monitor (`DisplayIdentity::key`).
+    monitor_key: String,
     placed: Vec<Placed>,
     left: Option<Entity<LeftIsland>>,
     /// The middle island, told when the dock's size changes (its icons are asked for again at the new size).
@@ -1085,7 +1100,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
             let fallback = rf_win::dock::thin::reserved_thickness(unit, super::thin::band_is_thin_on(d.id, cx));
             let band = rf_win::dock::band_backdrop::band_rect(area, mon.work, edge, fallback);
             let maximized = !always && super::thin::is_maximized_on(d.id, cx);
-            let wanted = rf_win::dock::band_backdrop::wanted(host.prefs.reserve, host.prefs.autohide, d.fullscreen, d.tucked, maximized, always);
+            let wanted = rf_win::dock::band_backdrop::wanted(host.prefs.reserve, host.prefs.autohides_key(&d.monitor_key), d.fullscreen, d.tucked, maximized, always);
             let rest_side = |kind: Kind| {
                 let g = d.geo?.glass(kind);
                 Some(layout::edge_axes(lowered_rect(layout::edge_axes(g, edge), d.side_drop), edge))
@@ -1340,12 +1355,15 @@ pub(super) fn apply_secondary_bands(cx: &mut App) {
     refresh_hide_flag(cx);
     let list: Vec<(String, i32)> = {
         let Some(host) = cx.try_global::<Host>() else { return };
-        if !host.prefs.reserves() {
+        if !host.prefs.reserve {
             Vec::new()
         } else {
             host.docks
                 .iter()
                 .filter_map(|d| {
+                    if !host.prefs.reserves_for(&d.monitor_key) {
+                        return None;
+                    }
                     let name = d.name.clone()?;
                     let (scale, size) = host.scale_size_of(d)?;
                     let unit = rf_win::dock::size::unit(scale, size);
@@ -1383,7 +1401,7 @@ fn refresh_hide_flag(cx: &mut App) {
 fn apply_home_reserve(cx: &mut App) {
     let Some(host) = cx.try_global::<Host>() else { return };
     let Some(system) = host.system.as_ref() else { return };
-    let band = if host.prefs.reserves() {
+    let band = if host.prefs.reserves_for(&host.home().monitor_key) {
         // the band is the dock's own height and margins: it follows the size (and any enlarged side islands) too
         let (unit, side_unit) = host.area().map_or((1.0, 1.0), |(m, _)| {
             (
@@ -1422,12 +1440,17 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
             }
             // the other monitors' docks: opened for a monitor that came, closed for one that went, placed again for one that changed
             let moved = sync_docks(cx);
+            refresh_dock_monitor_keys(cx);
             // the islands move; a panel that is open would be left where they were - the panel of a dock that moved, that is: a change of
             // another monitor does not move the island a panel on this monitor grew from
             let home_moved = host_mut(cx).is_none_or(|h| {
                 let now = rf_win::dock::primary_monitor();
                 std::mem::replace(&mut h.last_primary, now) != now
             });
+            if home_moved {
+                apply_reserve(cx);
+                sync_autohide(cx);
+            }
             if panel_is_hit(active(cx), home_moved, &moved) {
                 super::panel::close(rf_win::dock::panel::CloseCause::LayoutChanged, cx);
             }
@@ -1521,6 +1544,7 @@ fn sync_docks(cx: &mut App) -> Vec<MonId> {
             }
         }
     }
+    refresh_dock_monitor_keys(cx);
     sync_secondary_watch(cx);
     sync_autohide(cx);
     super::thin::docks_changed(cx);
@@ -1564,6 +1588,7 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
         id,
         name: Some(d.name.clone()),
         monitor: d.info,
+        monitor_key: String::new(),
         placed: Vec::new(),
         left: None,
         middle: None,
@@ -1771,15 +1796,37 @@ const AUTOHIDE_AFTER: Duration = Duration::from_millis(900);
 /// Auto-hide: how often the pointer is looked at (only while the setting is on).
 const AUTOHIDE_EVERY: Duration = Duration::from_millis(80);
 
-/// Auto-hide (Settings > Dock, issue 112): the watch runs only while the setting is on. Turned on, the docks stay up until the pointer
-/// has been away from them for [`AUTOHIDE_AFTER`]; turned off, every dock comes back up.
+/// Refreshes each dock's hardware-stable `monitor_key` from Windows Display Config.
+fn refresh_dock_monitor_keys(cx: &mut App) {
+    let ids = monitors::display_identities();
+    if ids.is_empty() {
+        return;
+    }
+    let Some(host) = host_mut(cx) else { return };
+    for d in &mut host.docks {
+        let found = if d.id.is_home() {
+            ids.iter().find(|i| i.primary).or_else(|| ids.iter().find(|i| i.info.handle == d.monitor.handle))
+        } else {
+            d.name
+                .as_deref()
+                .and_then(|name| ids.iter().find(|i| i.name.eq_ignore_ascii_case(name)))
+                .or_else(|| ids.iter().find(|i| i.info.handle == d.monitor.handle))
+        };
+        if let Some(id) = found {
+            d.monitor_key = id.key.clone();
+        }
+    }
+}
+
+/// Auto-hide (Settings > Dock, issue 112): the watch runs only while the setting is on. Turned on, the enabled docks stay up until the
+/// pointer has been away from them for [`AUTOHIDE_AFTER`]; turned off, or disabled for a monitor, those docks come back up.
 fn sync_autohide(cx: &mut App) {
     let Some(host) = cx.try_global::<Host>() else { return };
     let want = host.prefs.autohide;
-    if want == host.autohide_watch.is_some() {
-        return;
-    }
     if !want {
+        if host.autohide_watch.is_none() && !host.docks.iter().any(|d| d.tucked) {
+            return;
+        }
         let tucked: Vec<MonId> = host.docks.iter().filter(|d| d.tucked).map(|d| d.id).collect();
         if let Some(h) = host_mut(cx) {
             h.autohide_watch = None;
@@ -1793,10 +1840,34 @@ fn sync_autohide(cx: &mut App) {
         }
         return;
     }
+    let untuck: Vec<MonId> = host
+        .docks
+        .iter()
+        .filter(|d| d.tucked && !host.prefs.autohides_key(&d.monitor_key))
+        .map(|d| d.id)
+        .collect();
+    if !untuck.is_empty() {
+        if let Some(h) = host_mut(cx) {
+            for id in &untuck {
+                if let Some(d) = h.docks.iter_mut().find(|d| d.id == *id) {
+                    d.tucked = false;
+                    d.inside_at = None;
+                }
+            }
+        }
+        for id in untuck {
+            slide_tuck(id, cx);
+        }
+    }
+    let Some(host) = cx.try_global::<Host>() else { return };
+    if host.autohide_watch.is_some() {
+        return;
+    }
     let now = Instant::now();
     if let Some(h) = host_mut(cx) {
+        let prefs = h.prefs.clone();
         for d in &mut h.docks {
-            d.inside_at = Some(now);
+            d.inside_at = prefs.autohides_key(&d.monitor_key).then_some(now);
         }
     }
     let task = cx.spawn(async move |cx| {
@@ -1981,23 +2052,34 @@ fn autohide_step(cx: &mut App) -> bool {
     let busy = super::panel::is_open(cx) || super::app_menu::is_open(cx) || super::island_menu::is_open(cx);
     let for_windows = cx.try_global::<Settings>().is_some_and(|s| s.dock_autohide_windows);
     let after = cx.try_global::<Settings>().map_or(AUTOHIDE_AFTER, |s| Duration::from_millis(u64::from(s.dock_autohide_delay) * 100));
-    let looks: Vec<(MonId, rf_win::dock::layout::Rect, i32, bool)> = host
+    let looks: Vec<(MonId, rf_win::dock::layout::Rect, i32, bool, bool)> = host
         .docks
         .iter()
         .map(|d| {
+            let enabled = host.prefs.autohides_key(&d.monitor_key);
             let unit = host.scale_size_of(d).map_or(1.0, |(s, z)| rf_win::dock::size::unit(s, z));
             let side_unit = host.scale_side_size_of(d).map_or(unit, |(s, z)| rf_win::dock::size::unit(s, z));
             let rect = host.area_of(d).map_or(d.monitor.rect, |(m, _)| m.rect);
             // (where the islands stand when they are up: a window there covers the dock)
             let covered = !for_windows || d.geo.as_ref().is_none_or(|g| rf_win::dock::covered::window_over(&[g.islands.left, g.islands.middle, g.islands.right]));
-            (d.id, rect, band_thickness_for(unit, side_unit, host.prefs.position == DockEdge::Right, false), covered)
+            (d.id, rect, band_thickness_for(unit, side_unit, host.prefs.position == DockEdge::Right, false), covered, enabled)
         })
         .collect();
     let now = Instant::now();
     let mut changed = Vec::new();
     let Some(h) = host_mut(cx) else { return false };
-    for (id, r, band, covered) in looks {
+    for (id, r, band, covered, enabled) in looks {
         let Some(d) = h.docks.iter_mut().find(|d| d.id == id) else { continue };
+        if !enabled {
+            if d.tucked {
+                d.tucked = false;
+                d.inside_at = None;
+                changed.push(id);
+            } else {
+                d.inside_at = None;
+            }
+            continue;
+        }
         let edge = h.prefs.position;
         let r = layout::edge_axes(r, edge);
         let (x, y) = if edge == DockEdge::Right { (y, x) } else { (x, y) };
@@ -2265,6 +2347,9 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     } else if size_verdict == Some(SizeFile::Take { settle: true }) {
         // the sizes agree but the end-of-drag work was never done (its timers were lost)
         perform(size_live::AT_REST, cx);
+    }
+    if ch.autohide || ch.monitors {
+        refresh_dock_monitor_keys(cx);
     }
     if (ch.reserve || ch.autohide) && !ch.size {
         apply_reserve(cx);
@@ -2569,6 +2654,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         id: MonId::HOME,
         name: None,
         monitor,
+        monitor_key: String::new(),
         placed: Vec::new(),
         left: None,
         middle: None,
@@ -2629,6 +2715,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     // is told where it is in its window now, before it starts: it never covers the whole window, not even for a frame.
     let setup = setup_jobs(host.home(), &geo);
     cx.set_global(host);
+    refresh_dock_monitor_keys(cx);
     // the views were drawn once with the margins assumed before the layout was known
     cx.refresh_windows();
     // The panels (Start and search, the control centre, the calendar, the notifications): only the islands' glass is handed over now (for
@@ -2896,7 +2983,22 @@ mod tests {
     }
 
     fn prefs(reserve: bool, city: &str) -> Prefs {
-        Prefs { reserve, maximized_backdrop: Default::default(), backdrop_always: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, side_tall: false, side_same: true, side_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, opaque: false, radius: 24 }
+        Prefs { reserve, maximized_backdrop: Default::default(), backdrop_always: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, side_tall: false, side_same: true, side_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, autohide_monitors: Vec::new(), opaque: false, radius: 24 }
+    }
+
+    #[test]
+    fn per_monitor_autohide_gates_autohide_and_reserve() {
+        let mut p = prefs(true, "");
+        p.autohide = true;
+        p.autohide_monitors = vec!["laptop-key".into()];
+        assert!(p.autohides_key("laptop-key"));
+        assert!(!p.reserves_for("laptop-key"));
+        assert!(!p.autohides_key("external-key"));
+        assert!(p.reserves_for("external-key"));
+
+        let mut p2 = p.clone();
+        p2.autohide_monitors = vec!["external-key".into()];
+        assert!(changes(&p, &p2).autohide);
     }
 
     #[test]

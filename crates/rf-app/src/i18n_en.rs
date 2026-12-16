@@ -3182,4 +3182,9 @@ pub const EN: &[(&str, &str)] = &[
     ("Ayrıca Dock, Başlat ve masaüstü", "Plus the Dock, Start and desktop"),
     ("Explorer hiç başlamaz", "Explorer doesn't start"),
     ("Anahtarlar bir moda uymuyor", "The switches match no mode"),
+    ("Otomatik gizlenecek ekranlar", "Auto-hide monitors"),
+    ("Dock'un hangi ekranlarda otomatik gizleneceğini seçin. Bir ekranı açmak otomatik gizlemeyi açar; tüm ekranları kapatmak kapatır.", "Choose which screens auto-hide the Dock. Turning any screen on enables auto-hide; turning every screen off disables it."),
+    ("Dahili ekran", "Built-in display"),
+    ("Dahili", "Built-in"),
+    ("Harici", "External"),
 ];
