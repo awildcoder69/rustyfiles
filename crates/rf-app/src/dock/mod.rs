@@ -154,6 +154,11 @@ pub fn toggle_start(cx: &mut App) -> bool {
     panel::toggle_start_reported(cx)
 }
 
+/// Window handle of the Start panel while it is open (for the keyboard layer's focus check).
+pub fn start_hwnd(cx: &App) -> Option<isize> {
+    panel::start_hwnd(cx)
+}
+
 /// Win+1 .. Win+9: the home dock's `n`-th app (0-based), as a click on its icon (issue 91).
 pub fn open_app_number(n: usize, cx: &mut App) {
     if let Some(island) = host::middle_island_on(host::MonId::HOME, cx) {

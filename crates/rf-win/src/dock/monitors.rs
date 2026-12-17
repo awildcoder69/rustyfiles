@@ -228,6 +228,30 @@ pub fn display_identities() -> Vec<DisplayIdentity> {
         .collect()
 }
 
+/// Normalizes a Windows monitor device path so PnP re-enumeration counters (e.g. `&2&UID1001`
+/// vs `&3&UID1001` after unplugging an external display or switching GPUs) still match the same
+/// physical panel, while preserving distinct models and port UIDs.
+pub fn canonical_monitor_key(key: &str) -> String {
+    let lower = key.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix(r"\\?\display#") {
+        let mut parts = rest.split('#');
+        if let (Some(model), Some(instance)) = (parts.next(), parts.next())
+            && !model.is_empty()
+            && let Some(uid) = instance.split('&').rev().find(|seg| {
+                seg.strip_prefix("uid").is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            })
+        {
+            return format!("display#{model}#{uid}");
+        }
+    }
+    lower
+}
+
+/// Whether two stored or live monitor keys refer to the same physical display.
+pub fn monitor_keys_match(a: &str, b: &str) -> bool {
+    canonical_monitor_key(a) == canonical_monitor_key(b)
+}
+
 /// Whether Dock auto-hide is active on a monitor identified by `key`.
 /// Empty `selected` means all monitors auto-hide whenever `autohide` is true.
 pub fn autohide_enabled_on(autohide: bool, selected: &[String], key: &str) -> bool {
@@ -237,7 +261,7 @@ pub fn autohide_enabled_on(autohide: bool, selected: &[String], key: &str) -> bo
     if selected.is_empty() {
         return true;
     }
-    selected.iter().any(|k| k.eq_ignore_ascii_case(key))
+    selected.iter().any(|k| monitor_keys_match(k, key))
 }
 
 /// Updates `(dock_autohide, dock_autohide_monitors)` when the user toggles one monitor's auto-hide switch.
@@ -251,21 +275,27 @@ pub fn toggled_autohide_monitors(
     let mut current: Vec<String> = if !currently_autohiding {
         Vec::new()
     } else if selected.is_empty() {
-        all_connected_keys.to_vec()
+        all_connected_keys.iter().map(|k| canonical_monitor_key(k)).collect()
     } else {
         selected.to_vec()
     };
+    current.retain(|k| !monitor_keys_match(k, target_key));
     if turn_on {
-        if !current.iter().any(|k| k.eq_ignore_ascii_case(target_key)) {
-            current.push(target_key.to_string());
+        current.push(canonical_monitor_key(target_key));
+        let mut deduped: Vec<String> = Vec::with_capacity(current.len());
+        for k in current {
+            if !deduped.iter().any(|existing| monitor_keys_match(existing, &k)) {
+                deduped.push(k);
+            }
         }
         let all_on = all_connected_keys.len() > 1
-            && current.len() == all_connected_keys.len()
-            && all_connected_keys.iter().all(|c| current.iter().any(|k| k.eq_ignore_ascii_case(c)));
-        if all_on { (true, Vec::new()) } else { (true, current) }
+            && deduped.len() == all_connected_keys.len()
+            && all_connected_keys.iter().all(|c| deduped.iter().any(|k| monitor_keys_match(k, c)));
+        if all_on { (true, Vec::new()) } else { (true, deduped) }
+    } else if current.is_empty() {
+        (false, Vec::new())
     } else {
-        current.retain(|k| !k.eq_ignore_ascii_case(target_key));
-        if current.is_empty() { (false, Vec::new()) } else { (true, current) }
+        (true, current)
     }
 }
 
@@ -674,6 +704,22 @@ mod tests {
         assert_eq!(toggled_autohide_monitors(false, &[], &connected, "k_lap", true), (true, vec!["k_lap".into()]));
         assert_eq!(toggled_autohide_monitors(false, &["k_ext".into()], &connected, "k_lap", true), (true, vec!["k_lap".into()]));
         assert_eq!(toggled_autohide_monitors(false, &[], &["k_lap".into()], "k_lap", true), (true, vec!["k_lap".into()]));
+    }
+
+    #[test]
+    fn canonical_monitor_key_matches_across_pnp_reenumeration() {
+        let v2 = r"\\?\DISPLAY#MODA111#4&11223344&2&UID1001#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let v3 = r"\\?\DISPLAY#MODA111#4&11223344&3&UID1001#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let other_port = r"\\?\DISPLAY#MODB222#4&11223344&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let same_model_other_port = r"\\?\DISPLAY#MODB222#4&11223344&0&UID260#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert_eq!(canonical_monitor_key(v2), "display#moda111#uid1001");
+        assert!(monitor_keys_match(v2, v3));
+        assert!(autohide_enabled_on(true, &[v2.into()], v3));
+        assert!(!monitor_keys_match(other_port, same_model_other_port));
+        // Toggling off removes both stale &2& and current &3& entries cleanly.
+        assert_eq!(toggled_autohide_monitors(true, &[v2.into(), v3.into()], &[v3.into()], v3, false), (false, Vec::new()));
+        // Toggling on collapses stale &2& into one canonical entry.
+        assert_eq!(toggled_autohide_monitors(true, &[v2.into()], &[v3.into()], v3, true), (true, vec!["display#moda111#uid1001".into()]));
     }
 
     // ---- what a dock holds

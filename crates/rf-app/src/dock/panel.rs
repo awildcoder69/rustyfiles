@@ -360,6 +360,12 @@ pub fn is_open(cx: &App) -> bool {
     panel(cx).is_some_and(|p| p.open.is_some() || p.after.is_some())
 }
 
+/// Window handle of the Start panel while it is open (for the keyboard layer's focus check).
+pub fn start_hwnd(cx: &App) -> Option<isize> {
+    let p = panel(cx)?;
+    (p.open == Some(PanelId::START)).then(|| p.slot(PanelId::START).map(|s| s.hwnd)).flatten()
+}
+
 /// The Start panel's view (the file answers from the main app are handed to it).
 pub fn view(cx: &App) -> Option<Entity<StartView>> {
     panel(cx).and_then(|p| p.start.clone())
@@ -539,6 +545,8 @@ fn open_panel(id: PanelId, cx: &mut App) {
         }
         host::peek_over_fullscreen(cx);
     }
+    // Reveal an auto-hidden dock immediately so the panel does not open over a hidden or sliding island.
+    host::bring_up(want, cx);
     let Some((scale, work)) = host::monitor_work(cx) else { return };
     let Some(p) = cx.try_global::<PanelHost>() else { return };
     let Some(slot) = p.slot(id) else { return };
@@ -570,6 +578,7 @@ fn open_panel(id: PanelId, cx: &mut App) {
     }
     let front = rf_win::dock::foreground_root();
     let front_is_island = host::is_island_window(front, cx);
+    let opened_over_win_start = front != 0 && crate::shell::keylayer::is_windows_start(&rf_win::window::describe(front));
     let serial = {
         let p = cx.global_mut::<PanelHost>();
         p.serial += 1;
@@ -585,7 +594,10 @@ fn open_panel(id: PanelId, cx: &mut App) {
                 geo::FrontIs::Other
             };
             if let Some(prev) = geo::previous_on_open(front, whose, hint) {
-                p.previous = prev;
+                // Never record Windows' own Start/Search CoreWindow as `previous`: it stays alive while cloaked, so closing our
+                // panel would re-activate and pop Windows Start/Search right back up.
+                let prev_is_win_start = prev != 0 && crate::shell::keylayer::is_windows_start(&rf_win::window::describe(prev));
+                p.previous = if prev_is_win_start { 0 } else { prev };
             }
         }
         p.open = Some(id);
@@ -626,8 +638,17 @@ fn open_panel(id: PanelId, cx: &mut App) {
             }
         }
         geo::show_at(hwnd, rect);
-        // (the quiet kind: no tap of the Alt key into the window that is in front; the click that opened the panel was ours)
-        rf_win::window::bring_to_front_quietly(hwnd);
+        // When Windows' own Start/Search is in front (e.g. opened by a Win tap while an elevated window blocked our hook, issue 3090),
+        // lift the foreground lock so our Start takes focus and Windows' Start/Search light-dismisses instead of staying stuck behind it.
+        let fg_now = rf_win::window::foreground();
+        let replace_win_start = opened_over_win_start
+            || (fg_now != 0 && crate::shell::keylayer::is_windows_start(&rf_win::window::describe(fg_now)));
+        if replace_win_start {
+            rf_win::window::bring_to_front(hwnd);
+        } else {
+            // (the quiet kind: no tap of the Alt key into the window that is in front; the click that opened the panel was ours)
+            rf_win::window::bring_to_front_quietly(hwnd);
+        }
         if is_grown && let Some(island) = cx.update(|cx| grow_host::island_to_raise(cx)) {
             // the island's window goes back above the panel's, so the logo is drawn over the grown glass and takes its clicks
             rf_win::dock::island::raise(island);
@@ -970,7 +991,11 @@ pub fn close(cause: CloseCause, cx: &mut App) {
             }
             grow_panels::hands_keyboard_on(waiting, opened)
         });
-        if restore && !handing_over && let Some(target) = geo::restore_to(previous, fg, hwnd, geo::exists(previous)) {
+        if restore
+            && !handing_over
+            && let Some(target) = geo::restore_to(previous, fg, hwnd, geo::exists(previous))
+            && !crate::shell::keylayer::is_windows_start(&rf_win::window::describe(target))
+        {
             geo::give_back(target);
         }
     })

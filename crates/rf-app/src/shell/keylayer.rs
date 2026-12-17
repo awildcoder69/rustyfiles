@@ -263,7 +263,18 @@ impl Actions for GpuiActions<'_> {
         // for each tap that was taken; another window's title is written only when it is Windows' Start.
         self.cx
             .spawn(async move |cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(AFTER_TAP_MS)).await;
+                // Reclaim foreground if Windows' Start/Search came up beside or slightly after our Start panel (e.g. after an
+                // elevated window blocked the previous tap, issue 3090), so it light-dismisses instead of staying stuck behind ours.
+                for wait_ms in [250u64, 400] {
+                    cx.background_executor().timer(std::time::Duration::from_millis(wait_ms)).await;
+                    let front = rf_win::window::describe(rf_win::window::foreground());
+                    if is_windows_start(&front)
+                        && let Some(hwnd) = cx.update(|cx| crate::dock::start_hwnd(cx))
+                    {
+                        rf_win::window::bring_to_front(hwnd);
+                    }
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(AFTER_TAP_MS.saturating_sub(650))).await;
                 let front = rf_win::window::describe(rf_win::window::foreground());
                 if is_windows_start(&front) {
                     log::warn!("start: Windows' own Start is in front {AFTER_TAP_MS} ms after the tap ({front}): the mask key did not keep it shut");

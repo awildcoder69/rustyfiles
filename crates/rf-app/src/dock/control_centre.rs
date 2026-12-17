@@ -1040,25 +1040,32 @@ impl CcView {
             Quick::Awake => toggles::set_awake(!toggles::is_awake()),
             Quick::Power => {
                 if let Some(next) = self.power.map(toggles::next_mode) {
+                    use std::sync::Mutex;
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static POWER_SEQ: AtomicU64 = AtomicU64::new(0);
+                    static POWER_LOCK: Mutex<()> = Mutex::new(());
+                    let seq = POWER_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
                     self.power = Some(next);
                     self.power_ask = Some((next, Instant::now()));
                     cx.spawn(async move |this, cx| {
                         let actual = cx
                             .background_executor()
                             .spawn(async move {
-                                if toggles::set_power_mode(next) {
-                                    None
-                                } else {
-                                    Some(toggles::power_mode())
+                                let _guard = POWER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                                if POWER_SEQ.load(Ordering::Acquire) != seq {
+                                    return None;
                                 }
+                                if toggles::set_power_mode(next) { None } else { Some(toggles::power_mode()) }
                             })
                             .await;
                         if let Some(real) = actual {
                             let _ = this.update(cx, |me, cx| {
-                                me.power_ask = None;
-                                me.power = real;
-                                me.refit(cx);
-                                cx.notify();
+                                if POWER_SEQ.load(Ordering::Acquire) == seq {
+                                    me.power_ask = None;
+                                    me.power = real;
+                                    me.refit(cx);
+                                    cx.notify();
+                                }
                             });
                         }
                     })

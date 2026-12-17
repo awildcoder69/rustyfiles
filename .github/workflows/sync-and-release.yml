@@ -274,9 +274,9 @@ jobs:
       - name: Run targeted tests
         shell: pwsh
         run: |
-          cargo test --locked -p rf-win -- sysstatus::toggles dock::monitors
+          cargo test --locked -p rf-win --lib -- sysstatus::toggles sysstatus::hyperwatch dock::monitors winkey switcher::hook
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p rf-app --lib -- dock::cc_model dock::host dock::control dock::autohide_monitors_card dock_page the_dock_page i18n::tests installer::conflict_tests
+          cargo test --locked -p rf-app --lib -- dock::cc_model dock::host dock::control dock::autohide_monitors_card dock_page the_dock_page i18n::tests installer::conflict_tests shell::keylayer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build x64 release
