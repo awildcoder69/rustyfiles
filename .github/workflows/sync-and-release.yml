@@ -270,6 +270,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           shared-key: release-x64
+          cache-on-failure: true
 
       - name: Run targeted tests
         shell: pwsh
@@ -333,7 +334,7 @@ jobs:
           if ($a -ne $b) { throw 'Releases/rustyfiles-win-Portable.zip: root rustyfiles.exe is not our launcher' }
           Write-Host 'Releases/rustyfiles-win-Portable.zip: root rustyfiles.exe matches launcher'
 
-      - name: Promote main and tag
+      - name: Promote main and clear old forced tag
         shell: pwsh
         run: |
           if ($env:REBASED -eq 'true') {
@@ -343,18 +344,26 @@ jobs:
           if ($env:FORCED -eq 'true') {
             gh release view $env:TAG --repo "${{ github.repository }}" 2>$null | Out-Null
             if ($LASTEXITCODE -eq 0) {
-              gh release delete $env:TAG --repo "${{ github.repository }}" --yes
+              gh release delete $env:TAG --repo "${{ github.repository }}" --yes --cleanup-tag
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }
-          git tag -f $env:TAG HEAD
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git push --force origin "refs/tags/$env:TAG"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Avoid `git push --force refs/tags/$TAG`: force-updating an inherited upstream tag
+          # whose old tree predates .github/workflows/sync-and-release.yml is rejected under
+          # GITHUB_TOKEN (no `workflows` scope). Instead let `vpk upload github` create the
+          # release and tag on the already-updated `main` branch after deleting any stale tag.
+          gh api "repos/${{ github.repository }}/git/refs/tags/$env:TAG" 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/$env:TAG"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $global:LASTEXITCODE = 0
           if ($env:REBASED -eq 'true') {
             git push origin --delete "sync/$env:TAG"
             if ($LASTEXITCODE -ne 0) { Write-Warning "Could not delete scratch branch sync/$env:TAG" }
+            $global:LASTEXITCODE = 0
           }
+          exit 0
 
       - name: Publish release
         shell: pwsh
