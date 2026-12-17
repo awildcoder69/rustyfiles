@@ -129,7 +129,14 @@ impl KeyLayer {
         let mut taken = false;
         // (with only Win+E wanted the Windows key is watched for that chord alone: its tap stays Windows')
         let win_key = self.shared.win_on();
-        if (win_key || self.shared.win_e_on()) && !stale {
+        // A Windows key that came in while the callback sat in its own SendInput passed to the system already, with no mask between
+        // its press and release. Only update which Windows keys are held so we do not open Start twice (issue 3238).
+        if k.late {
+            self.win.observe_unseen(k.vk, k.down, k.injected());
+            if !self.win.any_down() {
+                self.combo_masked = false;
+            }
+        } else if (win_key || self.shared.win_e_on()) && !stale {
             let shell_combos = win_key && self.shared.combos_on();
             // About to decide on a chord with a Windows key believed down: ask the keyboard once.
             // If neither Windows key is down, the belief is stale, so let the typing pass.
@@ -362,6 +369,19 @@ mod tests {
         assert!(!r.win_up(VK_LWIN), "the release passes");
         assert_eq!(r.mask.sent(), 1, "the mask went in during the release's callback, before the release was let through");
         assert_eq!(r.posted(), vec![Posted::StartTap]);
+    }
+
+    #[test]
+    fn a_tap_told_late_is_not_acted_on_and_the_next_tap_still_is() {
+        let mut r = rig();
+        r.feed.push_raw_late(VK_LWIN, 0x5B, 0, true);
+        r.feed.push_raw_late(VK_LWIN, 0x5B, 0, false);
+        assert_eq!(r.mask.sent(), 0, "a mask after the release has passed would be too late");
+        assert_eq!(r.posted(), vec![]);
+        r.win_down(VK_LWIN);
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::StartTap]);
+        assert_eq!(r.mask.sent(), 1);
     }
 
     #[test]
